@@ -71,7 +71,8 @@ work; **Clear all** removes both the bin and the saved set.
 
 ### Browser limitations, stated plainly
 
-- Output is WebM (VP9/Opus in Chromium). There is no MP4 muxing in this path.
+- Output format is whatever the browser's `MediaRecorder` supports, tried in this order: WebM (VP9/Opus), WebM (VP8/Opus), WebM, then MP4. There is no muxing or encoder choice beyond that list, and the requested file extension cannot force a container the browser cannot record.
+- Developed and verified in Chromium. Firefox and Safari are untested. Safari records MP4 rather than WebM, so expect the MP4 fallback there.
 - Everything is re-encoded through the canvas, so this is not lossless, and
   merging runs at roughly real time: a 24-minute assembly took about 16.5
   minutes on the machine this was built on.
