@@ -1,0 +1,7 @@
+node_modules/
+.output/
+dist/
+.vercel/
+.nitro/
+src/routeTree.gen.ts
+package-lock.json

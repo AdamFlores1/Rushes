@@ -1,0 +1,6 @@
+# Keep images out of line-ending normalisation.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.webp binary
