@@ -1,0 +1,28 @@
+Rushes
+Copyright 2026 The Rushes Authors
+
+This product includes software developed by third parties. The browser app
+bundles the following packages at build time:
+
+  React, React DOM            MIT       Copyright Meta Platforms, Inc. and affiliates
+  TanStack Start / Router     MIT       Copyright Tanner Linsley
+  Radix UI primitives         MIT       Copyright WorkOS, Inc.
+  Tailwind CSS                MIT       Copyright Tailwind Labs, Inc.
+  zustand                     MIT       Copyright Paul Henschel
+  sonner                      MIT       Copyright Emil Kowalski
+  lucide-react                ISC       Copyright Lucide Contributors
+  class-variance-authority    Apache-2.0
+  clsx                        MIT
+  tailwind-merge              MIT
+
+The interface loads two typefaces from Google Fonts when the network allows it:
+
+  Fraunces                    SIL Open Font License 1.1
+  IBM Plex Sans               SIL Open Font License 1.1
+
+FFmpeg, ffprobe, Python, and MoviePy are NOT bundled with this repository. The
+optional Python engine in engine/ invokes whichever FFmpeg build you install and
+imports MoviePy at runtime, so both are supplied by you under their own licenses.
+FFmpeg builds that include GPL components (for example libx264) are distributed
+under the GPL; check `ffmpeg -version` for the configuration line before
+redistributing any build.
