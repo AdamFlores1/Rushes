@@ -3,7 +3,12 @@
 Turn a folder of footage into chronological, size-capped reels. Everything runs
 on your machine; nothing is uploaded.
 
-![The Rushes cutting room after splicing five sample clips into four reels](docs/screenshots/03-reels-ready.png)
+[![CI](https://github.com/AdamFlores1/rushes/actions/workflows/ci.yml/badge.svg)](https://github.com/AdamFlores1/rushes/actions/workflows/ci.yml)
+
+![Five sample clips loaded, planned into four parts, and spliced into four downloadable reels](docs/demo.gif)
+
+_Sample clips generated in the browser. The merge section is sped up; in
+reality splicing runs at roughly real time._
 
 Rushes is for the unglamorous part of video work: a card full of short clips
 that only make sense in order. Drop them in, and it sorts by recording time,
@@ -46,8 +51,9 @@ rushes** for five synthetic clips generated in the browser.
   each part is.
 - **Inspector** — a preview plus frame size, byte size and verification state
   for the selected clip.
-- **Room settings** (the sliders icon) — part length, output height, freeze
-  threshold, output name, skip preflight, rebuild from scratch.
+- **Room settings** (the sliders icon, [screenshot](docs/screenshots/04-settings.png)) — part
+  length, output height, freeze threshold, output name, skip preflight, rebuild
+  from scratch.
 
 Merging writes `merged_part1.webm`, `merged_part2.webm`, and so on, plus a
 manifest of which clip fingerprints went into which part. Reels and their

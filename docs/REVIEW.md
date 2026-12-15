@@ -17,6 +17,7 @@ limited. Written for whoever picks this up next.
 - Browser rebuilds keep old reels until the replacement succeeds and now save the replacement set to IndexedDB; a reload no longer resurrects the pre-rebuild output.
 - Browser recordings start without a MediaRecorder timeslice and drain queued frames before stopping. This gives each WebM a real duration header (previously `Infinity`, unseekable in some players) and stops the final clip's tail being truncated.
 - Sample generation waits for the recorder to finish before stopping the capture track and drains the last frames, so all five demo clips ingest and no longer come back header-only or several seconds short.
+- Sample clips are now encoded two at a time and a blob smaller than 4 KB is retried once. Five simultaneous `MediaRecorder`s were competing for the encoder and the last clip could still arrive header-only, which is how it showed up while recording the demo.
 - Python console setup replaces unencodable characters instead of crashing on legacy Windows code pages. Both engine copies are pure ASCII.
 - Multi-clip Python stream copies are verified frame-by-frame at every clip boundary. A boundary drop/duplicate is rejected and the part is re-encoded at CRF 19. Single-clip parts keep stream copy.
 - Output detection covers the browser choosing WebM even when a different extension was typed.
@@ -58,6 +59,8 @@ limited. Written for whoever picks this up next.
 ## Validation performed
 
 - `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build` pass. Tests: 27 pass, 0 fail (4 engine-copy invariant tests, 23 planning/formatting tests).
+- GitHub Actions repeats those four checks on every push to `main` and every pull request (`.github/workflows/ci.yml`).
+- `docs/demo.gif` is a real Playwright run of the sample flow (five clips, four parts, four reels), sped up with FFmpeg. `docs/social-preview.png` is the 1280x640 share card.
 - Browser end-to-end run (Playwright/Chromium): two 5s clips at a 6s cap produced two parts; the output name cleared and retyped correctly; switching from `first.webm` to `second.webm` and back restored each target's own reels; reload with no clips showed both saved reels and downloaded one; a rebuild to a single 10s part persisted and survived reload; Clear all emptied IndexedDB.
 - Downloaded browser reels were probed with FFprobe: VP9/Opus, 1280x720, finite durations (5.25s and 5.45s for 5s planned parts). Before the recorder fix the same output reported `duration=N/A` and `Infinity` in a media element.
 - Sample flow produced five clips (24s total) in four parts, with no decode failures.

@@ -87,11 +87,7 @@
 
 .sprocket-rail {
   background-color: var(--color-surface-2);
-  background-image: radial-gradient(
-    circle at 7px 50%,
-    var(--color-bg) 2.4px,
-    transparent 2.6px
-  );
+  background-image: radial-gradient(circle at 7px 50%, var(--color-bg) 2.4px, transparent 2.6px);
   background-size: 14px 100%;
   background-repeat: repeat-x;
 }

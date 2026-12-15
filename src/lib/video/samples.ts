@@ -157,19 +157,49 @@ export function sampleSpecs(): SampleSpec[] {
   ];
 }
 
+/**
+ * Five simultaneous MediaRecorders starve each other on a busy machine and a
+ * clip can come back header-only. Encode in small batches and retry a blob that
+ * is too small to contain anything.
+ */
+const SAMPLE_ENCODE_CONCURRENCY = 2;
+const MIN_SAMPLE_BYTES = 4096;
+
+async function encodeWithRetry(spec: SampleSpec): Promise<File> {
+  const first = await encodeSample(spec);
+  if (first.size >= MIN_SAMPLE_BYTES) return first;
+  return encodeSample(spec);
+}
+
+async function mapLimited<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await fn(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
 export async function buildSampleFiles(
   onProgress?: (done: number, total: number, name: string) => void,
 ): Promise<File[]> {
   const specs = sampleSpecs();
   let done = 0;
-  const files = await Promise.all(
-    specs.map(async (spec) => {
-      const file = await encodeSample(spec);
-      done += 1;
-      onProgress?.(done, specs.length, spec.name);
-      return file;
-    }),
-  );
+  const files = await mapLimited(specs, SAMPLE_ENCODE_CONCURRENCY, async (spec) => {
+    const file = await encodeWithRetry(spec);
+    done += 1;
+    onProgress?.(done, specs.length, spec.name);
+    return file;
+  });
   onProgress?.(specs.length, specs.length, "done");
   return files;
 }
