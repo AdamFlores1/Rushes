@@ -3,7 +3,7 @@
 Turn a folder of footage into chronological, size-capped reels. Everything runs
 on your machine; nothing is uploaded.
 
-[![CI](https://github.com/AdamFlores1/rushes/actions/workflows/ci.yml/badge.svg)](https://github.com/AdamFlores1/rushes/actions/workflows/ci.yml)
+[![CI](https://github.com/AdamFlores1/Rushes/actions/workflows/ci.yml/badge.svg)](https://github.com/AdamFlores1/Rushes/actions/workflows/ci.yml)
 
 ![Five sample clips loaded, planned into four parts, and spliced into four downloadable reels](docs/demo.gif)
 
