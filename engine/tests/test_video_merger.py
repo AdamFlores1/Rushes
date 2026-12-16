@@ -153,14 +153,19 @@ def test_reencode_keeps_every_audio_track(dirs):
     assert peak(2.6) < -50  # and silent during the clip that doesn't
 
 
-@pytest.mark.parametrize("size", ["2704x1520", "321x241"])
-def test_reencode_output_is_even_yuv420p(dirs, size):
+# Two different sizes force a re-encode; a single small clip may be stream-copied,
+# depending on which codecs the installed FFmpeg can put in an MP4.
+@pytest.mark.parametrize("sizes", [["2704x1520"], ["321x241", "301x221"]])
+def test_reencode_output_is_even_yuv420p(dirs, sizes):
     src, out = dirs
-    ff("-f", "lavfi", "-i", f"testsrc=size={size}:rate=10:duration=1", "-c:v", "ffv1", src / "odd.mkv")
+    for index, size in enumerate(sizes):
+        ff("-f", "lavfi", "-i", f"testsrc=size={size}:rate=10:duration=1", "-c:v", "ffv1",
+           src / f"odd{index}.mkv")
 
     result = merge(dirs)
 
     assert result.returncode == 0, result.stderr
+    assert "CRF 19" in result.stdout
     width, height, pix_fmt = probe(out / "merged_part1.mp4", "v:0", "width,height,pix_fmt")[0].split(",")
     assert int(width) % 2 == 0 and int(height) % 2 == 0
     assert pix_fmt == "yuv420p"
