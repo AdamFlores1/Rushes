@@ -521,6 +521,55 @@ def _parse_manifest_time(value):
         return None
 
 
+def ensure_rebuild_is_safe(m_path, output_dir, base_name, ext, directory, video_paths):
+    """
+    A completed rebuild deletes the previous output parts. Only allow that when
+    every clip those parts were made from is still among the sources, otherwise
+    the merged parts may be the last copy of that footage.
+    """
+    existing = existing_part_numbers(output_dir or ".", base_name, ext)
+    if not existing:
+        return
+
+    way_out = (
+        "A finished rebuild deletes the existing parts, so nothing was touched. "
+        "To keep them, use a different -o name, or move them out of the output folder first."
+    )
+    try:
+        parts = load_manifest(m_path)["parts"]
+    except ManifestError as e:
+        raise SystemExit(f"Refusing to rebuild: {e}\n{way_out}") from e
+
+    unknown = sorted(
+        os.path.basename(path) for number, path in existing.items()
+        if not isinstance(parts.get(str(number)), dict) or not parts[str(number)].get("clips")
+    )
+    if unknown:
+        raise SystemExit(
+            "Refusing to rebuild: there is no record of which clips went into "
+            + ", ".join(unknown) + ".\n" + way_out
+        )
+
+    current = dict(clip_fingerprint(p, directory) for p in video_paths)
+    lost = set()
+    for entry in parts.values():
+        clips = entry.get("clips") if isinstance(entry, dict) else None
+        if not isinstance(clips, dict):
+            raise SystemExit(f"Refusing to rebuild: the manifest has invalid clip data.\n{way_out}")
+        for rel, stored in clips.items():
+            now = current.get(rel)
+            stored_size = stored.get("size") if isinstance(stored, dict) else stored
+            # mtime may legitimately differ (copy, sync, touch); a different size may not.
+            if now is None or now["size"] != stored_size:
+                lost.add(rel)
+    if lost:
+        listing = "\n".join(f"  - {rel}" for rel in sorted(lost))
+        raise SystemExit(
+            f"Refusing to rebuild: {len(lost)} clip(s) in the existing output are missing from "
+            f"the source folder, or were replaced by a different file:\n{listing}\n{way_out}"
+        )
+
+
 def prune_and_collect(manifest, output_dir):
     """
     Collect source coverage and the latest tracked timestamp from a manifest
@@ -787,12 +836,13 @@ def verify_library(video_paths, workers=None):
 
     if not problems:
         print(f"\nAll {len(video_paths)} clip(s) decoded cleanly - no truncation/corruption detected.")
-        return
+        return True
 
     print(f"\n{len(problems)} of {len(video_paths)} clip(s) have a decode problem - merging "
           f"these as-is would silently freeze on the last good frame for the rest of the clip:\n")
     for path in sorted(problems):
         print(f"  - {os.path.basename(path)}: {problems[path]}")
+    return False
 
 
 def detect_freezes(path, min_duration=5.0, noise_db=-60):
@@ -975,7 +1025,7 @@ def preflight_scan_clip(path):
         try:
             audio_result = subprocess.run(
                 ["ffmpeg", "-hide_banner", "-v", "error", "-i", path,
-                 "-map", "0:a:0", "-vn", "-f", "null", "-"],
+                 "-map", "0:a", "-vn", "-f", "null", "-"],
                 capture_output=True, text=True, timeout=600,
             )
             audio_errors = [line.strip() for line in audio_result.stderr.splitlines() if line.strip()]
@@ -1051,7 +1101,7 @@ def preflight_check(video_paths, workers=None):
 
 def probe_stream_profile(path):
     """
-    Return the primary video/audio stream properties needed to decide whether
+    Return the primary video stream and every audio stream's properties needed to decide whether
     a part can be concatenated with FFmpeg stream copy (no re-encode, therefore
     no quality loss). A conservative exact-match test is intentional: false
     negatives merely fall back to the high-quality encoder; false positives
@@ -1079,7 +1129,7 @@ def probe_stream_profile(path):
 
     streams = data.get("streams", [])
     video = next((st for st in streams if st.get("codec_type") == "video"), None)
-    audio = next((st for st in streams if st.get("codec_type") == "audio"), None)
+    audio = [st for st in streams if st.get("codec_type") == "audio"]
     if video is None:
         return None
 
@@ -1103,7 +1153,7 @@ def probe_stream_profile(path):
     video_profile["rotation"] = rotation
     return {
         "video": video_profile,
-        "audio": ({key: audio.get(key) for key in audio_keys} if audio is not None else None),
+        "audio": [{key: st.get(key) for key in audio_keys} for st in audio],
     }
 
 
@@ -1253,7 +1303,7 @@ def try_stream_copy(batch_paths, temp_filename, profiles):
         command = [
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
             "-f", "concat", "-safe", "0", "-i", concat_path,
-            "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+            "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
         ]
         if output_ext in {".mp4", ".mov"}:
             command += ["-movflags", "+faststart"]
@@ -1305,6 +1355,63 @@ def open_clip_for_encode(path, profile):
     return VideoFileClip(path)
 
 
+def _audio_track_count(path):
+    out = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "a",
+         "-show_entries", "stream=index", "-of", "csv=p=0", path],
+        text=True,
+    )
+    return len(out.split())
+
+
+def replace_with_all_audio_tracks(batch_paths, track_counts, durations, video_file):
+    """
+    MoviePy only writes one audio track. When any source has more (OBS keeps the
+    mic on its own track), rebuild every track with FFmpeg and mux them next to
+    the already encoded video. A clip without track N contributes silence to it.
+    """
+    root, ext = os.path.splitext(video_file)
+    muxed = f"{root}.audio{ext}"
+    work = tempfile.mkdtemp(prefix="video_merge_audio_", dir=os.path.dirname(os.path.abspath(video_file)))
+    ffmpeg = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    pcm = ["-ac", "2", "-ar", str(REENCODE_AUDIO_FPS), "-c:a", "pcm_s16le"]
+    try:
+        tracks = []
+        for track in range(max(track_counts)):
+            listing = os.path.join(work, f"track{track}.ffconcat")
+            with open(listing, "w", encoding="utf-8", newline="\n") as f:
+                f.write("ffconcat version 1.0\n")
+                for i, (path, count, duration) in enumerate(zip(batch_paths, track_counts, durations)):
+                    piece = os.path.join(work, f"track{track}_clip{i}.wav")
+                    if track < count:
+                        source = ["-i", path, "-map", f"0:a:{track}", "-af", "apad"]
+                    else:
+                        source = ["-f", "lavfi", "-i", f"anullsrc=r={REENCODE_AUDIO_FPS}:cl=stereo"]
+                    subprocess.run(ffmpeg + source + pcm + ["-t", f"{duration:.6f}", piece], check=True)
+                    f.write(f"file '{_ffconcat_escape(piece)}'\n")
+            joined = os.path.join(work, f"track{track}.wav")
+            subprocess.run(
+                ffmpeg + ["-f", "concat", "-safe", "0", "-i", listing, "-c", "copy", joined], check=True
+            )
+            tracks.append(joined)
+
+        command = ffmpeg + ["-i", video_file]
+        for joined in tracks:
+            command += ["-i", joined]
+        command += ["-map", "0:v:0"]
+        for index in range(len(tracks)):
+            command += ["-map", f"{index + 1}:a:0"]
+        command += ["-c:v", "copy", "-c:a", "aac", "-b:a", REENCODE_AUDIO_BITRATE]
+        if ext.lower() in {".mp4", ".mov"}:
+            command += ["-movflags", "+faststart"]
+        subprocess.run(command + [muxed], check=True)
+        os.replace(muxed, video_file)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if os.path.exists(muxed):
+            os.remove(muxed)
+
+
 def write_part_to_staging(batch_paths, filename):
     """Write one part to a temporary file and return (mode, temp_filename)."""
     print(f"Writing {filename} ({len(batch_paths)} clips):")
@@ -1334,7 +1441,13 @@ def write_part_to_staging(batch_paths, filename):
         method = "chain" if len({tuple(c.size) for c in clips}) == 1 else "compose"
         combined = concatenate_videoclips(clips, method=method)
 
-        ffmpeg_params = ["-crf", str(REENCODE_CRF)]
+        # H.264 4:2:0 needs even dimensions. Without this, a 2.7K source scales to
+        # 1921x1080 and comes out as High 4:4:4, which many players can't decode.
+        ffmpeg_params = [
+            "-crf", str(REENCODE_CRF),
+            "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-pix_fmt", "yuv420p",
+        ]
         if ext.lower() in {".mp4", ".mov"}:
             ffmpeg_params += ["-movflags", "+faststart"]
 
@@ -1348,6 +1461,12 @@ def write_part_to_staging(batch_paths, filename):
                 audio_bitrate=REENCODE_AUDIO_BITRATE,
                 audio_fps=REENCODE_AUDIO_FPS,
                 ffmpeg_params=ffmpeg_params,
+            )
+
+        track_counts = [_audio_track_count(path) for path in batch_paths]
+        if max(track_counts) > 1:
+            replace_with_all_audio_tracks(
+                batch_paths, track_counts, [c.duration for c in clips], temp_filename
             )
 
         if caught:
@@ -1804,6 +1923,14 @@ def _run_merge_locked(args, directory, video_paths, output, base_name, ext, outp
     pending_rebuild_backup = rebuild_backup_path(base_name)
     m_path = manifest_path(base_name)
 
+    if args.dry_run and (
+        os.path.exists(transaction_path(base_name)) or os.path.isdir(pending_rebuild_backup)
+    ):
+        raise SystemExit(
+            "An earlier run was interrupted and needs recovery, which moves files. "
+            "A dry run won't do that. Run again without --dry-run to recover."
+        )
+
     try:
         if recover_part_commit(base_name):
             print("Recovered a part/manifest commit interrupted by an earlier run.")
@@ -1813,7 +1940,8 @@ def _run_merge_locked(args, directory, video_paths, output, base_name, ext, outp
     # Only clear leftover write artifacts after recovery has consumed any staged
     # files; deleting them earlier would destroy the data needed to finish or
     # roll back an interrupted two-rename commit.
-    cleanup_stale_own_artifacts(base_name, ext, m_path)
+    if not args.dry_run:
+        cleanup_stale_own_artifacts(base_name, ext, m_path)
 
     if os.path.isdir(pending_rebuild_backup):
         if restore_rebuild_backup_if_pristine(pending_rebuild_backup, base_name, m_path, ext):
@@ -1835,6 +1963,9 @@ def _run_merge_locked(args, directory, video_paths, output, base_name, ext, outp
                     "Current outputs do not match the backup, so refusing to guess. Inspect/restore the backup, "
                     "remove it deliberately, or choose a different output target."
                 )
+    if args.rebuild:
+        ensure_rebuild_is_safe(m_path, output_dir, base_name, ext, directory, video_paths)
+
     try:
         manifest = load_manifest_for_run(m_path, output_dir, base_name, ext, rebuild=args.rebuild)
         covered, start_after, latest_existing_time = (
@@ -1868,6 +1999,21 @@ def _run_merge_locked(args, directory, video_paths, output, base_name, ext, outp
             and stored.get("mtime_ns") == current["mtime_ns"]
         )
 
+    changed = sorted(
+        rel for p in video_paths
+        for rel, _ in [clip_fingerprint(p, directory)]
+        if rel in covered and not is_covered(p)
+    )
+    if changed:
+        listing = "\n".join(f"  - {rel}" for rel in changed)
+        raise SystemExit(
+            f"{len(changed)} clip(s) changed (size or modified time) since they were merged:\n"
+            f"{listing}\n"
+            "They are already in an existing part, so appending them would duplicate footage. "
+            "Nothing was written. If only the modified time changed, restore it. "
+            "If the footage really changed, re-run with --rebuild and the full source set."
+        )
+
     before_skip = len(video_paths)
     video_paths = [p for p in video_paths if not is_covered(p)]
     skipped_covered = before_skip - len(video_paths)
@@ -1894,7 +2040,7 @@ def _run_merge_locked(args, directory, video_paths, output, base_name, ext, outp
                 "footage already present in existing parts. Appending it would break "
                 "chronological order. Re-run with --rebuild and the full source set."
             )
-            return
+            raise SystemExit(1)
 
     if args.dry_run:
         preview_batches(video_paths, durations, base_name, ext, output_dir, start_after + 1, max_part_seconds)
@@ -1902,7 +2048,7 @@ def _run_merge_locked(args, directory, video_paths, output, base_name, ext, outp
 
     if not args.no_preflight:
         if not preflight_check(video_paths, workers=args.workers):
-            return
+            raise SystemExit(1)
 
     rebuild_backup = None
     if args.rebuild:
@@ -2051,7 +2197,8 @@ def main():
         return
 
     if args.verify:
-        verify_library(video_paths, workers=args.workers)
+        if not verify_library(video_paths, workers=args.workers):
+            raise SystemExit(1)
         return
 
     if args.detect_freezes:
