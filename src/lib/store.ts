@@ -92,10 +92,26 @@ type StudioState = {
 
 let logSeq = 0;
 
+/** The user's own part length while the samples' short cap is active; null otherwise. */
+let capBeforeSamples: number | null = null;
+
 function pendingClips(clips: Clip[], manifest: Manifest, rebuild: boolean): Clip[] {
   if (rebuild) return clips.filter((c) => !c.excluded && c.duration > 0);
   const covered = coveredFromManifest(manifest);
   return clips.filter((c) => !c.excluded && c.duration > 0 && !isCovered(c, covered));
+}
+
+/** Clips that went into existing reels but are not loaded now. A rebuild would drop them. */
+function missingFromRebuild(clips: Clip[], manifest: Manifest): string[] {
+  const loaded = clips.filter((c) => !c.excluded && c.duration > 0);
+  const missing: string[] = [];
+  for (const part of Object.values(manifest.parts)) {
+    for (const [key, value] of Object.entries(part.clips)) {
+      const one = coveredFromManifest({ parts: { one: { clips: { [key]: value } } } });
+      if (!loaded.some((c) => isCovered(c, one))) missing.push(key.split("::")[0]!);
+    }
+  }
+  return missing;
 }
 
 function chronologyConflict(
@@ -180,7 +196,17 @@ export const useStudio = create<StudioState>((set, get) => ({
       );
       return;
     }
-    set({ clips: [], selectedId: null, reels: [], manifest: emptyManifest() });
+    set({
+      clips: [],
+      selectedId: null,
+      reels: [],
+      manifest: emptyManifest(),
+      settings:
+        capBeforeSamples == null
+          ? get().settings
+          : { ...get().settings, maxPartSeconds: capBeforeSamples },
+    });
+    capBeforeSamples = null;
     state.log("info", "Bin, saved reels, and in-session merge history cleared.");
   },
 
@@ -201,7 +227,11 @@ export const useStudio = create<StudioState>((set, get) => ({
     }
 
     const settings = { ...current.settings, ...patch };
-    writeLocalJson(SETTINGS_KEY, settings);
+    if (patch.maxPartSeconds != null) capBeforeSamples = null;
+    writeLocalJson(SETTINGS_KEY, {
+      ...settings,
+      maxPartSeconds: capBeforeSamples ?? settings.maxPartSeconds,
+    });
 
     if (changingBase) {
       // Each output target has its own saved manifest/reel set in IndexedDB.
@@ -264,9 +294,10 @@ export const useStudio = create<StudioState>((set, get) => ({
     const state = get();
     if (state.job) return;
     for (const c of state.clips) URL.revokeObjectURL(c.objectUrl);
-    revokeReels(state.reels);
-    set({ clips: [], selectedId: null, reels: [], manifest: emptyManifest() });
-    state.log("info", "Bin and in-session merge history cleared. Saved reels were kept.");
+    // Keep the manifest and reels: without them the next splice would start
+    // again at part 1 and overwrite the saved output.
+    set({ clips: [], selectedId: null });
+    state.log("info", "Bin cleared. Saved reels were kept.");
   },
 
   ingestFiles: async (files) => {
@@ -389,7 +420,9 @@ export const useStudio = create<StudioState>((set, get) => ({
         set({ job: null, abort: null });
         return;
       }
-      get().setSettings({ maxPartSeconds: 10 });
+      // Session-only: the demo cap must not replace the saved part length.
+      capBeforeSamples ??= get().settings.maxPartSeconds;
+      set((s) => ({ settings: { ...s.settings, maxPartSeconds: 10 } }));
       get().log(
         "info",
         "Part length set to 10s so these shorts split into reels. Change it anytime in settings.",
@@ -497,6 +530,17 @@ export const useStudio = create<StudioState>((set, get) => ({
     const state = get();
     if (state.job) return;
 
+    if (state.settings.rebuild) {
+      const missing = missingFromRebuild(state.clips, state.manifest);
+      if (missing.length) {
+        state.log(
+          "error",
+          `Rebuild stopped: your saved reels contain ${missing.length} clip(s) that are not loaded (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", …" : ""}). Rebuilding would delete that footage. Load them too, or choose a different output name in settings.`,
+        );
+        return;
+      }
+    }
+
     const conflict = chronologyConflict(state.clips, state.manifest, state.settings.rebuild);
     if (conflict) {
       state.log(
@@ -599,6 +643,16 @@ export const useStudio = create<StudioState>((set, get) => ({
           targetHeight: state.settings.targetHeight,
           outputBase: state.settings.outputBase,
           signal: abort.signal,
+          onHiddenChange: (hidden) => {
+            const job = get().job;
+            if (job?.kind !== "merge") return;
+            set({
+              job: {
+                ...job,
+                label: hidden ? "Paused. Come back to this tab to continue." : "Splicing reels…",
+              },
+            });
+          },
           onProgress: (p) => {
             const completed = p.clipIndex + p.fraction;
             const inner = p.clipCount ? completed / p.clipCount : 0;

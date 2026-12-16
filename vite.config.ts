@@ -7,7 +7,7 @@ import { nitro } from "nitro/vite";
 // Dev server on 8080, built output previewed on 8081.
 export default defineConfig(({ command, isPreview }) => ({
   server: {
-    host: "0.0.0.0",
+    host: "127.0.0.1",
     port: 8080,
     strictPort: true,
   },
