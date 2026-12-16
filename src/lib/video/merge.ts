@@ -1,5 +1,6 @@
 import { even } from "./format";
 import { partFilename } from "./own-output";
+import { fingerprint } from "./types";
 import type { Clip, ManifestClipFingerprint, MergedReel, PlannedPart } from "./types";
 
 function pickMimeType(): string {
@@ -72,6 +73,8 @@ export async function mergePart(
     outputBase: string;
     signal?: AbortSignal;
     onProgress?: (p: MergeProgress) => void;
+    /** Fired when splicing pauses because the tab was hidden, and when it resumes. */
+    onHiddenChange?: (hidden: boolean) => void;
   },
 ): Promise<MergedReel> {
   const clips = part.clips.filter((c) => c.duration > 0);
@@ -135,7 +138,43 @@ export async function mergePart(
     }
   };
 
+  // Browsers stop delivering video frames to hidden pages, so recording on
+  // would bake a frozen picture into the reel. Pause everything until the tab
+  // is visible again.
+  let playing = false;
+  const onVisibilityChange = () => {
+    options.onHiddenChange?.(document.hidden);
+    if (document.hidden) {
+      if (recorder.state === "recording") recorder.pause();
+      if (playing) video.pause();
+    } else {
+      if (recorder.state === "paused") recorder.resume();
+      if (playing && !video.ended) void video.play().catch(() => undefined);
+    }
+  };
+  const waitUntilVisible = () =>
+    new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        document.removeEventListener("visibilitychange", check);
+        options.signal?.removeEventListener("abort", onAbort);
+      };
+      const check = () => {
+        if (document.hidden) return;
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        cleanup();
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      if (options.signal?.aborted) return onAbort();
+      if (!document.hidden) return resolve();
+      document.addEventListener("visibilitychange", check);
+      options.signal?.addEventListener("abort", onAbort);
+    });
+
   const stopAll = async () => {
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     if (recorder.state !== "inactive") {
       const stopped = waitEvent(recorder, "stop", 10_000);
       recorder.stop();
@@ -157,9 +196,12 @@ export async function mergePart(
   // No timeslice: Chrome finalizes a single-shot recording with a WebM
   // duration header. `start(250)` yields chunks whose combined file has no
   // duration (Infinity in media elements, unseekable in many players).
-  recorder.start();
+  document.addEventListener("visibilitychange", onVisibilityChange);
 
   try {
+    await waitUntilVisible();
+    recorder.start();
+
     for (let i = 0; i < clips.length; i++) {
       if (options.signal?.aborted) throw new DOMException("Aborted", "AbortError");
       const clip = clips[i]!;
@@ -171,6 +213,7 @@ export async function mergePart(
         fraction: 0,
       });
 
+      await waitUntilVisible();
       video.src = clip.objectUrl;
       await waitEvent(video, "loadeddata", 20_000);
       ensureAudio();
@@ -213,8 +256,10 @@ export async function mergePart(
       }
 
       try {
-        await video.play();
-        await new Promise<void>((resolve, reject) => {
+        await waitUntilVisible();
+        playing = true;
+        // Listen for the end before play(): hiding the tab can interrupt play().
+        const finished = new Promise<void>((resolve, reject) => {
           const onEnded = () => {
             cleanup();
             resolve();
@@ -236,7 +281,13 @@ export async function mergePart(
           video.addEventListener("error", onError);
           options.signal?.addEventListener("abort", onAbort, { once: true });
         });
+        finished.catch(() => undefined);
+        await video.play().catch((err: unknown) => {
+          if (!(err instanceof DOMException && err.name === "AbortError")) throw err;
+        });
+        await finished;
       } finally {
+        playing = false;
         stoppedDrawing = true;
         if (raf) cancelAnimationFrame(raf);
         if (videoFrameCallback && "cancelVideoFrameCallback" in video) {
@@ -247,6 +298,7 @@ export async function mergePart(
       }
     }
 
+    await waitUntilVisible();
     if (recorder.state !== "inactive") {
       // Drain the encoder's queued final frames; stopping immediately after
       // the last draw can drop the tail of the last clip.
@@ -260,6 +312,7 @@ export async function mergePart(
     throw err;
   }
 
+  document.removeEventListener("visibilitychange", onVisibilityChange);
   video.removeAttribute("src");
   video.load();
   videoTrack.stop();
@@ -283,8 +336,13 @@ export function coveredFromManifest(manifest: {
 }): Map<string, ManifestClipFingerprint | number> {
   const covered = new Map<string, ManifestClipFingerprint | number>();
   for (const entry of Object.values(manifest.parts)) {
-    for (const [path, value] of Object.entries(entry.clips)) {
-      covered.set(path, value);
+    for (const [key, value] of Object.entries(entry.clips)) {
+      if (typeof value === "number" || key.endsWith(`::${value.size}::${value.lastModified}`)) {
+        covered.set(key, value);
+      } else {
+        // Manifests saved by older versions were keyed by source path alone.
+        covered.set(fingerprint({ name: key, ...value }), value);
+      }
     }
   }
   return covered;
@@ -294,7 +352,9 @@ export function isCovered(
   clip: Pick<Clip, "name" | "sourcePath" | "size" | "lastModified">,
   covered: Map<string, ManifestClipFingerprint | number>,
 ): boolean {
-  const value = covered.get(clip.sourcePath) ?? covered.get(clip.name);
-  if (typeof value === "number") return value === clip.size; // v1 manifest compatibility
-  return !!value && value.size === clip.size && value.lastModified === clip.lastModified;
+  if (covered.has(fingerprint(clip)) || covered.has(fingerprint({ ...clip, sourcePath: "" }))) {
+    return true;
+  }
+  const legacy = covered.get(clip.sourcePath) ?? covered.get(clip.name);
+  return typeof legacy === "number" && legacy === clip.size; // v1 manifest compatibility
 }

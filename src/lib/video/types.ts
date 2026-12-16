@@ -119,7 +119,8 @@ export function fingerprint(item: {
 export function clipFingerprintMap(clips: Clip[]): Record<string, ManifestClipFingerprint> {
   const out: Record<string, ManifestClipFingerprint> = {};
   for (const c of clips) {
-    out[c.sourcePath] = {
+    // Keyed by fingerprint, not path: two cards can both contain GX010001.MP4.
+    out[fingerprint(c)] = {
       size: c.size,
       lastModified: c.lastModified,
       creationTime: c.creationTime,

@@ -76,7 +76,7 @@ function SlateMark() {
         y="62"
         fill="currentColor"
         fillOpacity="0.8"
-        fontFamily="Fraunces, serif"
+        fontFamily="Fraunces Variable, serif"
         fontSize="16"
       >
         RUSHES
