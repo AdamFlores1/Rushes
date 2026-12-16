@@ -29,6 +29,14 @@ limited. Written for whoever picks this up next.
 - A merged part must have a readable duration close to the planned duration before its manifest entry is committed.
 - Rebuild keeps the prior manifest and parts in a recovery folder using same-filesystem renames. Interrupted rebuilds are restored or discarded only when the current output set matches the backup. Conflicts fail closed.
 
+- Python `--rebuild` and the browser rebuild refuse to run when clips recorded in the existing output are not all present, since finishing would delete the only merged copy of them.
+- Clearing the bin keeps the manifest and saved reels, so the next splice appends instead of overwriting part 1.
+- Browser splicing pauses while the tab is hidden; browsers stop delivering video frames there, which used to bake a frozen picture into the reel.
+- A merged source whose size or mtime changed stops the Python run instead of being appended a second time.
+- Python output keeps all audio tracks, and re-encodes to even-dimension yuv420p.
+- Python `--dry-run` no longer performs crash recovery. Failed preflight, failed `--verify`, and out-of-order appends exit non-zero.
+- Browser manifests are keyed by clip fingerprint, so same-named files from different cards are tracked separately.
+
 ## Reliability changes
 
 - Python preflight does one full decode pass per pending clip and does not run stillness analysis automatically.
@@ -53,12 +61,12 @@ limited. Written for whoever picks this up next.
 - In-browser timestamp parsing is strongest for MP4/MOV. Other containers often fall back to file modification time.
 - Python 3.13 is the tested runtime. Python 3.15 has no Windows Pillow wheel at the tested version, so MoviePy cannot be installed there.
 - There is no installer and no signed build. Running from source is the supported path.
-- No media fixtures or media unit tests are checked in, so the merge paths are verified by hand with temporary media or real user clips. The checked-in tests cover planning, formatting and invariant logic only.
+- No media fixtures are checked in. The Python merge paths are covered by `engine/tests`, which generates clips with FFmpeg; the browser splicing path is verified by hand.
 - FFmpeg, ffprobe, Python and MoviePy are not bundled. Nothing here has been audited for redistribution as a packaged application.
 
 ## Validation performed
 
-- `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build` pass. Tests: 27 pass, 0 fail (4 engine-copy invariant tests, 23 planning/formatting tests).
+- `npm run typecheck`, `npm run lint`, `npm test`, and `npm run build` pass. Tests: 31 pass, 0 fail (4 engine-copy invariant tests, 27 planning/formatting/tracking tests). `pytest engine/tests`: 12 pass.
 - GitHub Actions repeats those four checks on every push to `main` and every pull request (`.github/workflows/ci.yml`).
 - `docs/demo.gif` is a real Playwright run of the sample flow (five clips, four parts, four reels), sped up with FFmpeg. `docs/social-preview.png` is the 1280x640 share card.
 - Browser end-to-end run (Playwright/Chromium): two 5s clips at a 6s cap produced two parts; the output name cleared and retyped correctly; switching from `first.webm` to `second.webm` and back restored each target's own reels; reload with no clips showed both saved reels and downloaded one; a rebuild to a single 10s part persisted and survived reload; Clear all emptied IndexedDB.

@@ -141,10 +141,17 @@ npm test
 npm run build
 ```
 
-`npm test` covers part planning, formatting, own-output detection, and the
-engine-copy invariant. There are no checked-in media fixtures and no automated
-media tests: the merge paths are verified by hand with temporary footage in a
-real browser and with FFprobe on the output. `docs/REVIEW.md` records which
+`npm test` covers part planning, formatting, own-output detection, clip
+tracking, and the engine-copy invariant. The Python engine has end-to-end
+regression tests that generate tiny clips with FFmpeg:
+
+```sh
+pip install moviepy pytest
+pytest engine/tests
+```
+
+The browser splicing path has no automated media tests and is verified by hand
+in a real browser. `docs/REVIEW.md` records which
 defects were found and fixed, and which limitations remain.
 
 ## Layout
