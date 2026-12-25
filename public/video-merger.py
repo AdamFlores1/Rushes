@@ -13,6 +13,21 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
+# Rushes depends on libraries that ship prebuilt Windows wheels only for a
+# bounded range of Python versions. Pillow 11.x has no prebuilt wheel for
+# Python 3.15+ and cannot be built from source without C development headers,
+# so those interpreters are unsupported. Fail fast with a clear message rather
+# than letting a dependency build fail mid-run.
+_MIN_PYTHON = (3, 8)
+_MAX_PYTHON = (3, 14)
+if not (_MIN_PYTHON <= sys.version_info[:2] <= _MAX_PYTHON):
+    raise SystemExit(
+        f"Unsupported Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}. "
+        f"Rushes requires Python {_MIN_PYTHON[0]}.{_MIN_PYTHON[1]} through "
+        f"{_MAX_PYTHON[0]}.{_MAX_PYTHON[1]} (Pillow has no prebuilt Windows wheel "
+        f"for Python 3.15+). Use a supported interpreter, e.g. `py -3.13`."
+    )
+
 from moviepy import VideoFileClip, concatenate_videoclips
 
 DEFAULT_MAX_PART_SECONDS = 1200  # 20 minutes per output part
