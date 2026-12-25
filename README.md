@@ -91,16 +91,73 @@ work; **Clear all** removes both the bin and the saved set.
 `engine/video_merger.py` is the same tool for local files, built on FFmpeg and
 MoviePy. It is also downloadable from the running browser app.
 
+Rushes pins to a Python version that has prebuilt binary wheels for all of its
+dependencies (notably Pillow). Python 3.15+ is unsupported because Pillow ships
+no prebuilt Windows wheel for it and cannot be built from source without C
+development headers. The launcher below explicitly selects Python 3.13.
+
+### Install dependencies
+
 ```sh
 pip install moviepy
 ffmpeg -version        # ffmpeg and ffprobe must be on PATH
 ```
 
-```sh
-python engine/video_merger.py -d "D:\footage\2024-05-01" -o merged.mp4
-python engine/video_merger.py -d . -r --dry-run
-python engine/video_merger.py -d . --max-part-seconds 600 --verify
+### Run via the launcher (recommended)
+
+```powershell
+./run-engine.ps1 -d "D:\footage\2024-05-01" -o merged.mp4
+./run-engine.ps1 -d . -r --dry-run
+./run-engine.ps1 -d . --max-part-seconds 600 --verify
 ```
+
+Or call `py -3.13` directly:
+
+```sh
+py -3.13 engine/video_merger.py -d "D:\footage\2024-05-01" -o merged.mp4
+py -3.13 engine/video_merger.py -d . -r --dry-run
+py -3.13 engine/video_merger.py -d . --max-part-seconds 600 --verify
+```
+
+### GUI (no command line)
+
+`run_gui.py` is a small Tkinter window that wraps the engine so you never have
+to type commands. Double-click `launch_gui.bat` (or run `python run_gui.py`
+with the project venv), then:
+
+1. **Footage folder** — browse to the folder containing your clips.
+2. **Output folder** — browse to the folder where the merged reels should go.
+3. (Optional) set output file name, recursive subfolders, deep verify, or max seconds per part.
+4. Click **Run**. The engine output streams into the log box.
+
+When **Deep verify** is ticked, the GUI runs the engine's full decode check
+first and only starts the merge if every clip is clean. Success is reported only
+when the engine actually wrote output part file(s); an empty folder, failed
+pre-flight/deep verify, or a run that writes nothing is reported as such instead
+of as a successful merge. **Cancel** stops a running job (including child
+FFmpeg processes), and closing the window mid-run asks before cancelling.
+Progress bars are collapsed into a status percentage so the log stays readable.
+
+The GUI uses `.venv/Scripts/python.exe` (Python 3.13) internally, so it never
+falls back to the unsupported system Python 3.15.
+
+### VS Code
+
+The project includes a preconfigured virtual environment (`.venv`, Python 3.13) and
+VS Code workspace settings (`.vscode/`) that select it automatically when you open
+the folder. This means running `python` in the VS Code integrated terminal — or
+launching the debug configuration — uses Python 3.13 by default, never the
+unsupported system Python 3.15.
+
+To create the venv yourself if it is missing:
+
+```powershell
+py -3.13 -m venv .venv
+.venv\Scripts\python.exe -m pip install moviepy
+```
+
+The included launch configuration (`Rushes: Run video_merger.py`) also points at
+`.venv/Scripts/python.exe` explicitly.
 
 | Flag                    | Purpose                                                |
 | ----------------------- | ------------------------------------------------------ |
@@ -109,7 +166,7 @@ python engine/video_merger.py -d . --max-part-seconds 600 --verify
 | `-r, --recursive`       | Include subfolders                                     |
 | `-n, --dry-run`         | Plan only, merge nothing                               |
 | `--max-part-seconds`    | Size cap per part (default 1200)                       |
-| `--verify`              | Deep-verify inputs before merging                      |
+| `--verify`              | Full-decode verify only (exits without merging)        |
 | `--no-preflight`        | Skip the pre-merge check                               |
 | `--detect-freezes`      | Report near-static spans (diagnostic only)             |
 | `--freeze-min-duration` | Threshold for the above, in seconds                    |
