@@ -16,12 +16,15 @@ its manifest, part-naming, or incremental logic. It only:
 """
 
 import codecs
+import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
@@ -30,6 +33,8 @@ ENGINE = os.path.join(SCRIPT_DIR, "engine", "video_merger.py")
 VENV_PYTHON = os.path.join(SCRIPT_DIR, ".venv", "Scripts", "python.exe")
 
 SUPPORTED_OUTPUT_EXTENSIONS = (".mp4", ".mov", ".mkv", ".avi")
+DEFAULT_OUTPUT_NAME = "merged.mp4"
+MANIFEST_SUFFIX = ".manifest.json"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PROGRESS_RE = re.compile(r"\d+%\s*\|")
@@ -68,6 +73,26 @@ def _child_env():
     return env
 
 
+def _existing_outputs(folder):
+    """Output names that `folder` holds merge manifests for, most recently used first."""
+    found = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.name.endswith(MANIFEST_SUFFIX):
+                    continue
+                try:
+                    with open(entry.path, encoding="utf-8") as handle:
+                        parts = json.load(handle)["parts"]
+                    ext = os.path.splitext(next(iter(parts.values()))["filename"])[1]
+                    found.append((entry.stat().st_mtime, entry.name[: -len(MANIFEST_SUFFIX)] + ext))
+                except (OSError, ValueError, LookupError, TypeError, AttributeError, StopIteration):
+                    continue
+    except OSError:
+        pass
+    return [name for _, name in sorted(found, reverse=True)]
+
+
 class RushesGUI:
     def __init__(self, root):
         self.root = root
@@ -76,7 +101,9 @@ class RushesGUI:
 
         self.input_dir = tk.StringVar()
         self.output_dir = tk.StringVar()
-        self.output_name = tk.StringVar(value="merged.mp4")
+        self.output_name = tk.StringVar(value=DEFAULT_OUTPUT_NAME)
+        self._suggested_name = DEFAULT_OUTPUT_NAME
+        self.output_dir.trace_add("write", self._suggest_output_name)
         self.recursive = tk.BooleanVar(value=False)
         self.verify = tk.BooleanVar(value=False)
         self.max_seconds = tk.StringVar(value="1200")
@@ -87,6 +114,7 @@ class RushesGUI:
         self._closing = False
         self._cancel_requested = False
         self._proc = None
+        self._written_parts = []
         self._active_phase = ""
         self._latest_progress = None
         self._last_progress_shown = None
@@ -182,6 +210,39 @@ class RushesGUI:
         if d:
             self.output_dir.set(d)
 
+    def _suggest_output_name(self, *_):
+        """Follow the series the output folder already holds, unless a name was typed."""
+        if self.output_name.get() != self._suggested_name:
+            return
+        known = _existing_outputs(self.output_dir.get().strip())
+        self._suggested_name = known[0] if known else DEFAULT_OUTPUT_NAME
+        self.output_name.set(self._suggested_name)
+
+    def _confirm_series(self, outd, name):
+        """
+        A new name starts over: the engine only skips clips listed in that name's
+        manifest. Ask before doing that beside an existing series.
+        Returns the name to use, or None to not run.
+        """
+        known = _existing_outputs(outd)
+        wanted = os.path.normcase(os.path.splitext(name)[0])
+        if not known or any(os.path.normcase(os.path.splitext(k)[0]) == wanted for k in known):
+            return name
+        answer = messagebox.askyesnocancel(
+            "Different output name",
+            f"This folder already has merged videos named '{known[0]}'.\n"
+            f"Using '{name}' merges every clip again.\n\n"
+            f"Yes: add only the new clips to '{known[0]}'\n"
+            f"No: start '{name}' anyway",
+            parent=self.root,
+        )
+        if answer is None:
+            return None
+        if not answer:
+            return name
+        self.output_name.set(known[0])
+        return known[0]
+
     def _append_log(self, text):
         self.log.configure(state="normal")
         self.log.insert(tk.END, text + "\n")
@@ -200,7 +261,7 @@ class RushesGUI:
     def _validate_inputs(self):
         inp = self.input_dir.get().strip()
         outd = self.output_dir.get().strip()
-        name = self.output_name.get().strip() or "merged.mp4"
+        name = self.output_name.get().strip() or DEFAULT_OUTPUT_NAME
         max_s = self.max_seconds.get().strip() or "1200"
 
         if not inp:
@@ -247,6 +308,9 @@ class RushesGUI:
         if validated is None:
             return
         inp, outd, name, max_val = validated
+        name = self._confirm_series(outd, name)
+        if name is None:
+            return
         out_path = os.path.join(outd, name)
 
         self._run_input = inp
@@ -258,6 +322,7 @@ class RushesGUI:
 
         self._clear_log()
         self._cancel_requested = False
+        self._written_parts = []
         self._active_phase = ""
         self._latest_progress = None
         self._last_progress_shown = None
@@ -356,7 +421,11 @@ class RushesGUI:
             self._post("line", "=== Deep verify (full decode of every clip) ===")
             signals = set()
             written = []
-            proc = self._spawn([python_exe, "-u", ENGINE, "-d", inp, "--verify"])
+            # Same folder options and target as the merge, so both see the same clips.
+            cmd = [python_exe, "-u", ENGINE, "-d", inp, "-o", self._run_out_path, "--verify"]
+            if self._run_recursive:
+                cmd.append("-r")
+            proc = self._spawn(cmd)
             if proc is None:
                 return {"kind": "cancelled"}
             code = self._stream_process(proc, "Verifying", signals, written)
@@ -377,14 +446,16 @@ class RushesGUI:
         cmd += ["--max-part-seconds", str(self._run_max_seconds)]
 
         signals = set()
-        written_parts = []
+        written_parts = self._written_parts = []
         proc = self._spawn(cmd)
         if proc is None:
             return {"kind": "cancelled"}
         code = self._stream_process(proc, "Merging", signals, written_parts)
         self._proc = None
         if self._cancel_requested:
-            return {"kind": "cancelled"}
+            self._discard_partials()
+            # Parts committed before the cancel stay on disk; say so.
+            return {"kind": "cancelled", "parts": [p for p in written_parts if os.path.isfile(p)]}
         if code != 0:
             return {"kind": "merge_failed", "code": code}
         if "no_video_files" in signals:
@@ -422,6 +493,35 @@ class RushesGUI:
             except Exception:
                 pass
 
+    def _discard_partials(self):
+        """Delete the half-written files of this run's parts. Call once the engine is dead."""
+        for part in self._written_parts:
+            folder, name = os.path.split(part)
+            root = os.path.splitext(name)[0]
+            prefixes = (f"{root}.partial.", f"{root}.partialTEMP_MPY_")
+            try:
+                entries = os.listdir(folder)
+            except OSError:
+                continue
+            for entry in entries:
+                if entry.startswith(prefixes):
+                    self._remove_when_released(os.path.join(folder, entry))
+
+    @staticmethod
+    def _remove_when_released(path):
+        # Windows can keep a file locked for a moment after its writer is killed.
+        for _ in range(30):
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                else:
+                    os.remove(path)
+                return
+            except FileNotFoundError:
+                return
+            except OSError:
+                time.sleep(0.1)
+
     def _cancel_clicked(self):
         if not self._running:
             return
@@ -439,7 +539,15 @@ class RushesGUI:
                 return
             self._closing = True
             self._cancel_requested = True
-            self._terminate_process()
+            proc = self._proc
+            if proc is not None:
+                self._terminate_process(proc)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+            # The process exits with the window, so the worker thread can't do this.
+            self._discard_partials()
             self.root.destroy()
         else:
             self.root.destroy()
@@ -556,10 +664,14 @@ class RushesGUI:
             self._append_log("")
             self._append_log("Cancelled — the merge did not complete.")
             self.status_var.set("Cancelled")
+            names = [os.path.basename(p) for p in result.get("parts", [])]
+            if names:
+                kept = f"Already finished and kept: {', '.join(names)}"
+                self._append_log(kept)
+            else:
+                kept = "No output was finalized."
             if not self._closing:
-                messagebox.showinfo(
-                    "Cancelled", "Merge cancelled. No output was finalized.", parent=self.root
-                )
+                messagebox.showinfo("Cancelled", f"Merge cancelled.\n{kept}", parent=self.root)
         else:
             message = result.get("message", "Unknown error")
             self._append_log("")
