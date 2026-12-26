@@ -740,6 +740,31 @@ def scan_videos(video_paths, workers=None):
     return sorted_paths, stats, durations, timestamps
 
 
+# FFmpeg's throwaway null output complains when two decoded frames round to the
+# same output timestamp. Every frame still decoded, so it is not a source fault.
+_NULL_MUXER_DTS_RE = re.compile(
+    r"^\[null @ [^\]]+\] Application provided invalid, non monotonically increasing dts to muxer"
+)
+
+
+def _decode_error_lines(stderr):
+    """Return the stderr lines from a null-output decode that indicate a real problem."""
+    errors = []
+    ignoring = False
+    for line in stderr.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("frame="):
+            continue
+        if _NULL_MUXER_DTS_RE.match(stripped):
+            ignoring = True
+            continue
+        if ignoring and stripped.startswith("Last message repeated"):
+            continue
+        ignoring = False
+        errors.append(stripped)
+    return errors
+
+
 def verify_clip(path):
     """
     Fully decode `path`'s video stream via ffmpeg (no output file written, no
@@ -796,7 +821,7 @@ def verify_clip(path):
     # -stats writes its own progress line(s) to stderr even on a clean file
     # (separated by \r, which splitlines() also recognizes) - those aren't
     # errors, so exclude them before treating anything left as a real problem.
-    error_lines = [ln for ln in result.stderr.splitlines() if not ln.lstrip().startswith("frame=")]
+    error_lines = _decode_error_lines(result.stderr)
     if error_lines:
         return error_lines[0]
 
@@ -1017,10 +1042,7 @@ def preflight_scan_clip(path):
     # Everything else that survives error-level filtering is a genuine ffmpeg
     # error worth surfacing. Recoverable warning-level metadata messages are not
     # treated as corruption.
-    error_lines = [
-        ln.strip() for ln in stderr.splitlines()
-        if ln.strip() and not ln.lstrip().startswith("frame=")
-    ]
+    error_lines = _decode_error_lines(stderr)
     if error_lines:
         # Keep the first few distinct errors without flooding the console.
         seen = set()
@@ -1043,7 +1065,7 @@ def preflight_scan_clip(path):
                  "-map", "0:a", "-vn", "-f", "null", "-"],
                 capture_output=True, text=True, timeout=600,
             )
-            audio_errors = [line.strip() for line in audio_result.stderr.splitlines() if line.strip()]
+            audio_errors = _decode_error_lines(audio_result.stderr)
             if audio_errors:
                 for line in audio_errors[:3]:
                     problems.append(f"audio decode error: {line}")
@@ -1233,8 +1255,9 @@ def _frame_md5_at(path, timestamp):
 
 def _stream_copy_frame_exact(batch_paths, output_path):
     """
-    Verify a stream-copy concat is frame-exact: every input frame appears in
-    the output in order. Returns True when the output can be trusted.
+    Verify a stream-copy concat lost no frames: the output stores as many as the
+    inputs, and the frames on both sides of each join are there. Timestamps may
+    overlap by about a frame at a join, which a player can skip.
 
     The FFmpeg concat demuxer with -c copy does not modify packets, so when
     the last frame of one clip and the first frame of the next share a
@@ -1273,7 +1296,9 @@ def _stream_copy_frame_exact(batch_paths, output_path):
         window = subprocess.run(
             ["ffmpeg", "-v", "error", "-ss", str(max(0.0, cumulative - 0.2)),
              "-t", "0.5", "-i", output_path, "-map", "0:v:0",
-             "-f", "framemd5", "-"],
+             # Keep frames whose timestamps overlap at the join. Without this FFmpeg
+             # drops one while decoding and it looks missing from the file.
+             "-fps_mode", "passthrough", "-f", "framemd5", "-"],
             capture_output=True, text=True,
         ).stdout
         boundary_hashes = {
@@ -1307,7 +1332,7 @@ def try_stream_copy(batch_paths, temp_filename, profiles):
     try:
         output_dir = os.path.dirname(temp_filename) or "."
         with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".ffconcat", prefix="video_merge_",
+            mode="w", suffix=".ffconcat", prefix=f"{os.path.basename(temp_filename)}.",
             dir=output_dir, delete=False, encoding="utf-8", newline="\n",
         ) as concat_file:
             concat_path = concat_file.name
@@ -1387,7 +1412,9 @@ def replace_with_all_audio_tracks(batch_paths, track_counts, durations, video_fi
     """
     root, ext = os.path.splitext(video_file)
     muxed = f"{root}.audio{ext}"
-    work = tempfile.mkdtemp(prefix="video_merge_audio_", dir=os.path.dirname(os.path.abspath(video_file)))
+    work = tempfile.mkdtemp(
+        prefix=f"{os.path.basename(video_file)}.", dir=os.path.dirname(os.path.abspath(video_file))
+    )
     ffmpeg = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
     pcm = ["-ac", "2", "-ar", str(REENCODE_AUDIO_FPS), "-c:a", "pcm_s16le"]
     try:
@@ -1476,6 +1503,8 @@ def write_part_to_staging(batch_paths, filename):
                 audio_bitrate=REENCODE_AUDIO_BITRATE,
                 audio_fps=REENCODE_AUDIO_FPS,
                 ffmpeg_params=ffmpeg_params,
+                # MoviePy defaults to the working directory for its temporary audio.
+                temp_audiofile_path=os.path.dirname(os.path.abspath(temp_filename)),
             )
 
         track_counts = [_audio_track_count(path) for path in batch_paths]
@@ -2212,6 +2241,17 @@ def main():
         return
 
     if args.verify:
+        # With a target given, check the same sources a merge would use.
+        target = (args.output or "").strip().strip('"\'')
+        if target:
+            base_name, ext = os.path.splitext(target)
+            video_paths = [
+                p for p in video_paths
+                if not is_own_output(p, target, base_name, ext or ".mp4")
+            ]
+            if not video_paths:
+                print("No video files found after excluding this script's own previous output.")
+                return
         if not verify_library(video_paths, workers=args.workers):
             raise SystemExit(1)
         return
