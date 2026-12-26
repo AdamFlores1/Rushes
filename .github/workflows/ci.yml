@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -38,7 +38,7 @@ jobs:
       - name: Install
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg xvfb
           pip install moviepy pytest
       - name: Test
-        run: pytest engine/tests -v
+        run: xvfb-run -a pytest engine/tests -v
